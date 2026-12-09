@@ -1,0 +1,4 @@
+{"op":"PUT","key":"user:1","value":"Aarav"}
+{"op":"PUT","key":"user:2","value":"Priya"}
+{"op":"PUT","key":"user:1","value":"Aarav (Updated)"}
+{"op":"DEL","key":"user:2"}

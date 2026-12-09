@@ -1,0 +1,15 @@
+{
+  "name": "lsm-storage-engine",
+  "version": "0.1.0",
+  "description": "An LSM-Tree embedded key-value storage engine built from scratch in Node.js",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "vitest": "^5.1.2"
+  }
+}
