@@ -1,29 +1,42 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { KeyValueDatabase } from './database.js';
 
 async function main() {
-  const dbPath = './data/phase1-demo';
+  const dbDir = './data/phase3-demo';
+  await fs.rm(dbDir, { recursive: true, force: true });
 
-  console.log('--- Session 1: Writing data to disk ---');
-  const db1 = new KeyValueDatabase(dbPath);
+  console.log('--- Step 1: Writing records with Binary WAL & Sequence Numbers ---');
+  const db1 = new KeyValueDatabase(dbDir, { syncWal: true });
   await db1.open();
 
-  await db1.put('user:1', 'Aarav');
-  await db1.put('user:2', 'Priya');
-  await db1.put('user:1', 'Aarav (Updated)'); // Overwrite existing key
-  await db1.delete('user:2'); // Tombstone delete
+  const seq1 = await db1.put('account:100', 'balance=5000');
+  const seq2 = await db1.put('account:200', 'balance=9200');
+  const seq3 = await db1.put('account:100', 'balance=4750');
+  console.log(`Assigned sequence numbers: ${seq1}, ${seq2}, ${seq3}`);
 
-  console.log('Session 1 -> user:1:', await db1.get('user:1'));
-  console.log('Session 1 -> user:2:', await db1.get('user:2'));
-  console.log('Session 1 -> live keys:', db1.size());
+  // Rotate WAL to segment 000002.wal
+  const frozenSegment = await db1.rotateWal();
+  console.log(`Rotated WAL -> frozen segment #${frozenSegment}, now writing to segment #2`);
+
+  const seq4 = await db1.put('account:300', 'balance=1500');
+  console.log(`Assigned sequence number in segment #2: ${seq4}`);
   await db1.close();
 
-  console.log('\n--- Session 2: Reopening database from disk ---');
-  const db2 = new KeyValueDatabase(dbPath);
+  console.log('\n--- Step 2: Simulating Power Cut (Appending 11 Torn Bytes to 000002.wal) ---');
+  const seg2Path = path.join(dbDir, 'wal', '000002.wal');
+  await fs.appendFile(seg2Path, Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]));
+
+  console.log('\n--- Step 3: Reopening Database & Running Crash Recovery ---');
+  const db2 = new KeyValueDatabase(dbDir, { syncWal: true });
   await db2.open();
 
-  console.log('Session 2 -> user:1:', await db2.get('user:1'));
-  console.log('Session 2 -> user:2:', await db2.get('user:2'));
-  console.log('Session 2 -> live keys:', db2.size());
+  console.log('Recovery report:', JSON.stringify(db2.lastRecoveryReport, null, 2));
+  console.log('Recovered account:100 ->', await db2.get('account:100'));
+  console.log('Recovered account:200 ->', await db2.get('account:200'));
+  console.log('Recovered account:300 ->', await db2.get('account:300'));
+  console.log('Resumed sequenceNumber ->', db2.currentSequenceNumber());
+
   await db2.close();
 }
 

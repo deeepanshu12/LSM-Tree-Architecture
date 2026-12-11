@@ -1,0 +1,5 @@
+{"op":"PUT","key":"order:104","value":"Keyboard"}
+{"op":"PUT","key":"order:101","value":"Monitor"}
+{"op":"PUT","key":"order:103","value":"Mouse"}
+{"op":"PUT","key":"order:102","value":"Laptop Stand"}
+{"op":"DEL","key":"order:103"}

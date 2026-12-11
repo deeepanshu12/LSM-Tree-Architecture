@@ -1,5 +1,5 @@
-// Fixed per-entry metadata overhead  in bytes
-const ENTRY_OVERHEAD_BYTES = 16;
+// Fixed per-entry metadata overhead (pointers, flags, sequence number, length headers) in bytes
+const ENTRY_OVERHEAD_BYTES = 24;
 
 function measureEntryBytes(key, value) {
   const keyBytes = Buffer.byteLength(key, 'utf8');
@@ -8,21 +8,16 @@ function measureEntryBytes(key, value) {
 }
 
 /**
- 
+ * Baseline MemTable backed by a sorted JavaScript Array.
  * Demonstrates O(log N) binary search vs. O(N) splice insertion cost.
  */
 export class SortedArrayMemTable {
   constructor() {
-    /** @type {Array<{ key: string, value: string | null, deleted: boolean }>} */
+    /** @type {Array<{ key: string, value: string | null, deleted: boolean, seq: number }>} */
     this.items = [];
     this.byteSize = 0;
   }
 
-  /**
-   * Binary search for exact key or insertion index.
-   * Uses standard UTF-16 code-unit comparison (< / >) for deterministic ordering.
-   * @param {string} key
-   */
   #findIndex(key) {
     let low = 0;
     let high = this.items.length - 1;
@@ -49,8 +44,9 @@ export class SortedArrayMemTable {
    * @param {string} key
    * @param {string | null} value
    * @param {boolean} [deleted=false]
+   * @param {number} [seq=0]
    */
-  put(key, value, deleted = false) {
+  put(key, value, deleted = false, seq = 0) {
     const { found, index } = this.#findIndex(key);
     const newBytes = measureEntryBytes(key, value);
 
@@ -59,9 +55,10 @@ export class SortedArrayMemTable {
       const oldBytes = measureEntryBytes(existing.key, existing.value);
       existing.value = value;
       existing.deleted = deleted;
+      existing.seq = seq;
       this.byteSize += newBytes - oldBytes;
     } else {
-      this.items.splice(index, 0, { key, value, deleted });
+      this.items.splice(index, 0, { key, value, deleted, seq });
       this.byteSize += newBytes;
     }
   }
@@ -69,20 +66,26 @@ export class SortedArrayMemTable {
   /**
    * Records a tombstone deletion marker for the key.
    * @param {string} key
+   * @param {number} [seq=0]
    */
-  delete(key) {
-    this.put(key, null, true);
+  delete(key, seq = 0) {
+    this.put(key, null, true, seq);
   }
 
   /**
-   * Returns the internal entry ({ key, value, deleted }) or undefined if absent.
+   * Returns the internal entry ({ key, value, deleted, seq }) or undefined if absent.
    * @param {string} key
    */
   getEntry(key) {
     const { found, index } = this.#findIndex(key);
     if (!found) return undefined;
     const entry = this.items[index];
-    return { key: entry.key, value: entry.value, deleted: entry.deleted };
+    return {
+      key: entry.key,
+      value: entry.value,
+      deleted: entry.deleted,
+      seq: entry.seq,
+    };
   }
 
   /**
@@ -97,8 +100,8 @@ export class SortedArrayMemTable {
 
   /**
    * Yields entries in ascending lexicographical key order.
-   * @param {string | null} [startKey=null] - Inclusive lower bound
-   * @param {string | null} [endKey=null] - Inclusive upper bound
+   * @param {string | null} [startKey=null]
+   * @param {string | null} [endKey=null]
    */
   *entries(startKey = null, endKey = null) {
     let startIndex = 0;
@@ -111,7 +114,12 @@ export class SortedArrayMemTable {
       if (endKey !== null && entry.key > endKey) {
         break;
       }
-      yield { key: entry.key, value: entry.value, deleted: entry.deleted };
+      yield {
+        key: entry.key,
+        value: entry.value,
+        deleted: entry.deleted,
+        seq: entry.seq,
+      };
     }
   }
 
@@ -130,12 +138,14 @@ class SkipListNode {
    * @param {string | null} key
    * @param {string | null} value
    * @param {boolean} deleted
+   * @param {number} seq
    * @param {number} level
    */
-  constructor(key, value, deleted, level) {
+  constructor(key, value, deleted, seq, level) {
     this.key = key;
     this.value = value;
     this.deleted = deleted;
+    this.seq = seq;
     /** @type {Array<SkipListNode | null>} */
     this.next = new Array(level + 1).fill(null);
   }
@@ -146,15 +156,10 @@ class SkipListNode {
  * Achieves O(log N) expected search, insert, and tombstone updates without array shifts.
  */
 export class SkipListMemTable {
-  /**
-   * @param {object} [options]
-   * @param {number} [options.maxLevel=16] - Maximum tower height (16 levels at p=0.25 supports 4B+ keys)
-   * @param {number} [options.probability=0.25] - Level promotion probability (matches RocksDB)
-   */
   constructor({ maxLevel = 16, probability = 0.25 } = {}) {
     this.maxLevel = maxLevel;
     this.probability = probability;
-    this.head = new SkipListNode(null, null, false, maxLevel);
+    this.head = new SkipListNode(null, null, false, 0, maxLevel);
     this.currentLevel = 0;
     this.count = 0;
     this.byteSize = 0;
@@ -173,12 +178,12 @@ export class SkipListMemTable {
    * @param {string} key
    * @param {string | null} value
    * @param {boolean} [deleted=false]
+   * @param {number} [seq=0]
    */
-  put(key, value, deleted = false) {
+  put(key, value, deleted = false, seq = 0) {
     const update = new Array(this.maxLevel + 1).fill(null);
     let current = this.head;
 
-    // Descend from highest active express lane to base lane, recording predecessors
     for (let level = this.currentLevel; level >= 0; level--) {
       while (current.next[level] !== null && current.next[level].key < key) {
         current = current.next[level];
@@ -189,16 +194,15 @@ export class SkipListMemTable {
     const existing = current.next[0];
     const newBytes = measureEntryBytes(key, value);
 
-    // Key already exists: update in place and adjust byteSize delta
     if (existing !== null && existing.key === key) {
       const oldBytes = measureEntryBytes(existing.key, existing.value);
       existing.value = value;
       existing.deleted = deleted;
+      existing.seq = seq;
       this.byteSize += newBytes - oldBytes;
       return;
     }
 
-    // Key is new: roll tower height and splice forward pointers
     const newLevel = this.#randomLevel();
     if (newLevel > this.currentLevel) {
       for (let level = this.currentLevel + 1; level <= newLevel; level++) {
@@ -207,7 +211,7 @@ export class SkipListMemTable {
       this.currentLevel = newLevel;
     }
 
-    const newNode = new SkipListNode(key, value, deleted, newLevel);
+    const newNode = new SkipListNode(key, value, deleted, seq, newLevel);
     for (let level = 0; level <= newLevel; level++) {
       newNode.next[level] = update[level].next[level];
       update[level].next[level] = newNode;
@@ -220,13 +224,14 @@ export class SkipListMemTable {
   /**
    * Records a tombstone deletion marker for the key.
    * @param {string} key
+   * @param {number} [seq=0]
    */
-  delete(key) {
-    this.put(key, null, true);
+  delete(key, seq = 0) {
+    this.put(key, null, true, seq);
   }
 
   /**
-   * Returns the internal entry ({ key, value, deleted }) or undefined if absent.
+   * Returns the internal entry ({ key, value, deleted, seq }) or undefined if absent.
    * @param {string} key
    */
   getEntry(key) {
@@ -244,6 +249,7 @@ export class SkipListMemTable {
         key: candidate.key,
         value: candidate.value,
         deleted: candidate.deleted,
+        seq: candidate.seq,
       };
     }
 
@@ -262,9 +268,8 @@ export class SkipListMemTable {
 
   /**
    * Yields entries in ascending lexicographical key order.
-   * Seeks to startKey in O(log N) via express lanes, then walks Level 0 linearly.
-   * @param {string | null} [startKey=null] - Inclusive lower bound
-   * @param {string | null} [endKey=null] - Inclusive upper bound
+   * @param {string | null} [startKey=null]
+   * @param {string | null} [endKey=null]
    */
   *entries(startKey = null, endKey = null) {
     let current = this.head;
@@ -287,6 +292,7 @@ export class SkipListMemTable {
         key: current.key,
         value: current.value,
         deleted: current.deleted,
+        seq: current.seq,
       };
       current = current.next[0];
     }
@@ -297,7 +303,7 @@ export class SkipListMemTable {
   }
 
   clear() {
-    this.head = new SkipListNode(null, null, false, this.maxLevel);
+    this.head = new SkipListNode(null, null, false, 0, this.maxLevel);
     this.currentLevel = 0;
     this.count = 0;
     this.byteSize = 0;
